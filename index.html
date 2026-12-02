@@ -6632,13 +6632,28 @@ async function fetchAll(table, order='', filtroForcado) {
   // Antes as páginas vinham uma de cada vez: com 5 mil registros eram 5 idas e
   // voltas em sequência. Agora buscamos a 1ª página e, se ela veio cheia,
   // disparamos as próximas em blocos simultâneos.
+  // [CORREÇÃO] A ordenação tem desempate por "id": sem isso, registros com a
+  // mesma data podiam se repetir ou sumir na troca de página (acima de 1.000).
   const limit = 1000;
   const PARALELO = 4;
-  const orderParam = order ? `order=${order}&` : '';
   const fEmp = (filtroForcado !== undefined) ? filtroForcado : filtroEmpresaQuery(table);
-  const pagina = off => sbFetch(table, 'GET', null, `?${orderParam}limit=${limit}&offset=${off}${fEmp}`);
+  let orderParam = order ? `order=${order},id&` : 'order=id&';
+  // [CORREÇÃO] Página que falha é tentada de novo (até 2x) antes de desistir
+  const pagina = async off => {
+    for (let t = 0; t < 3; t++) {
+      const r = await sbFetch(table, 'GET', null, `?${orderParam}limit=${limit}&offset=${off}${fEmp}`);
+      if (r) return r;
+      if (_sbUltimoErro && _sbUltimoErro.tipo === 'sem-sessao') return null;
+    }
+    return null;
+  };
 
-  const primeira = await pagina(0);
+  let primeira = await pagina(0);
+  // Tabela sem coluna "id": refaz sem o desempate (comportamento antigo)
+  if (!primeira && _sbUltimoErro && _sbUltimoErro.status === 400) {
+    orderParam = order ? `order=${order}&` : '';
+    primeira = await pagina(0);
+  }
   if (!primeira || primeira.length === 0) return [];
   let all = primeira;
   if (primeira.length < limit) return all;
@@ -6650,7 +6665,16 @@ async function fetchAll(table, order='', filtroForcado) {
     const lotes = await Promise.all(offs.map(pagina));
     let acabou = false;
     for (const lote of lotes) {
-      if (!lote || lote.length === 0) { acabou = true; break; }
+      if (!lote) {
+        // [CORREÇÃO] Antes a falha era tratada como "fim da tabela" sem aviso
+        console.error(`[Sistema] fetchAll ${table}: falha ao buscar uma página — dados INCOMPLETOS.`);
+        if (!fetchAll._avisou) {
+          fetchAll._avisou = true;
+          setTimeout(() => alert('⚠️ Não foi possível carregar todos os registros de "' + table + '".\n\nOs dados na tela podem estar incompletos. Atualize a página (F5).' + sbErroMsg()), 0);
+        }
+        acabou = true; break;
+      }
+      if (lote.length === 0) { acabou = true; break; }
       all = all.concat(lote);
       if (lote.length < limit) { acabou = true; break; }
     }
@@ -6686,13 +6710,13 @@ async function loadAllData() {
       fetchAll('reposicoes', 'dt_reposicao'), // 16
       fetchAll('empresas', 'nome'), // 17 — nunca filtrado por empresa
       // 18 — Custos fixos e suas vigências (guardados na tabela `config`)
-      sbFetch('config', 'GET', null, '?key=like.custofixo_*&limit=5000'),
+      cfgFetchPrefix('custofixo_'),
       // 19 — Cobrança: follow-ups e recebimentos parciais (tabela `config`)
-      sbFetch('config', 'GET', null, '?key=like.cobranca:*&limit=5000'),
+      cfgFetchPrefix('cobranca:'),
       // 20 — Modelos de mensagem de cobrança (WhatsApp)
       sbFetch('config', 'GET', null, '?key=eq.cobranca_mensagens&limit=1'),
       // 21 — Auditoria: histórico de alterações (tabela `config`)
-      sbFetch('config', 'GET', null, '?key=like.audit:*&order=key.desc&limit=3000'),
+      cfgFetchPrefix('audit:', 3000, true),
       // 22/23 — Obras e vínculos lançamento→obra (tabela `config`)
       cfgFetchPrefix(OBRA_PREFIX),
       cfgFetchPrefix(OBRALANC_PREFIX),
@@ -10156,9 +10180,9 @@ async function confirmarMarcarRecebidoMassa() {
 async function backupLancamentos() {
   console.log('Buscando dados direto do banco (lancamentos + lancreceber)...');
   const [pagar, receber] = await Promise.all([
-    sbFetch('lancamentos', 'GET', null, '?select=*'),
-    sbFetch('lancreceber', 'GET', null, '?select=*')
-  ]);
+    fetchAll('lancamentos', '', ''),
+    fetchAll('lancreceber', '', '')
+  ]).then(r => (_sbUltimoErro && !r[0].length && !r[1].length) ? [null, null] : r);
   if (!pagar || !receber) {
     console.error('Não foi possível buscar os dados para backup. Nada foi baixado.');
     alert('Falha ao buscar os dados do banco. Backup NÃO foi gerado. Veja o console para detalhes.');
@@ -21118,13 +21142,17 @@ const OBRA_PREFIX = 'obra:';
 const OBRALANC_PREFIX = 'obralanc:';
 
 // Lê todas as linhas da `config` com um prefixo, página por página.
-async function cfgFetchPrefix(prefix) {
+// [CORREÇÃO] max = limite total de linhas; desc = mais recentes primeiro.
+// Ordena com desempate por id para a paginação não pular/repetir linhas.
+async function cfgFetchPrefix(prefix, max = 100000, desc = false) {
   const out = [];
-  for (let off = 0; off < 100000; off += 1000) {
-    const rows = await sbFetch('config', 'GET', null, `?key=like.${encodeURIComponent(prefix)}*&order=key&limit=1000&offset=${off}`);
+  const ord = desc ? 'key.desc,id.desc' : 'key,id';
+  for (let off = 0; off < max; off += 1000) {
+    const lim = Math.min(1000, max - off);
+    const rows = await sbFetch('config', 'GET', null, `?key=like.${encodeURIComponent(prefix)}*&order=${ord}&limit=${lim}&offset=${off}`);
     if (!rows) return off === 0 ? null : out;
     out.push(...rows);
-    if (rows.length < 1000) break;
+    if (rows.length < lim) break;
   }
   return out;
 }
