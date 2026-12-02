@@ -8523,6 +8523,9 @@ async function updateLancamento() {
   const _empEdit = empresaDoForm('edit-empresa');
   if (_empEdit === null) return;
   if (!validarParcelasPagasForm('edit-parcela-dates', parseInt(document.getElementById('edit-parcelas').value)||1, banco)) return;
+  // Vigências/valor antes da edição: só reajusta os meses que ainda estavam com o valor antigo.
+  const _cfAntes = cfEhCustoFixo(l.id)
+    ? { vigencias: JSON.parse(JSON.stringify(cfDadosDoLanc(l.id).vigencias || [])), valorBase: l.valor || 0 } : null;
   l.empresa_id = _empEdit;
   l.dtcompra = document.getElementById('edit-dtcompra').value;
   l.dtprev = document.getElementById('edit-dtprev').value;
@@ -8579,7 +8582,7 @@ async function updateLancamento() {
   if (!okCfE) alert('⚠ O lançamento foi salvo, mas o custo fixo/vigências não puderam ser gravados.' + sbErroMsg());
   else if (ehCustoFixoEdit) {
     window._cfUltimaSync = null;
-    await cfGerarLancamentosMensais(l);
+    await cfGerarLancamentosMensais(l, _cfAntes);
     const sy = window._cfUltimaSync;
     if (sy && (sy.excluidos || sy.atualizados || sy.pagosForaVig)) {
       alert('🔁 Custo fixo atualizado conforme as vigências:' +
@@ -20644,7 +20647,17 @@ async function cfSalvarNoBanco(lancId, ativo, vigencias) {
 //  • mês que deixou de estar em alguma vigência (ex.: vigência encurtada) → exclui o lançamento, se ainda em aberto;
 //  • mês coberto mas com valor diferente da vigência → atualiza o valor, se ainda em aberto.
 // Lançamentos já pagos nunca são mexidos. Retorna o que fez (e altera dados.gerados).
-async function cfSincronizarGerados(l, dados) {
+// Valor que a vigência define para o mês k (AAAA-MM); null se nenhuma cobre.
+function _cfValorVigNoMes(vigs, valorBase, k) {
+  const v = vigOrdenar(vigs || []).find(x => x.inicio && x.inicio.slice(0, 7) <= k && (!x.fim || x.fim.slice(0, 7) >= k));
+  if (!v) return null;
+  return (v.valor != null && v.valor !== '') ? (parseFloat(v.valor) || 0) : (valorBase || 0);
+}
+// [CORREÇÃO] O valor de um mês gerado só é reajustado quando a VIGÊNCIA mudou
+// (parâmetro "antes" = vigências e valor do lançamento antes da edição) e o mês
+// ainda está com o valor antigo. Valores alterados à mão em qualquer mês são
+// respeitados — antes eram sobrescritos a cada abertura do sistema.
+async function cfSincronizarGerados(l, dados, antes) {
   const r = { excluidos: 0, atualizados: 0, pagosForaVig: 0, mudou: false };
   if (!l || !dados) return r;
   const vigs = vigOrdenar(dados.vigencias || []);
@@ -20671,8 +20684,11 @@ async function cfSincronizarGerados(l, dados) {
       excluir.push({ k, gid });
       continue;
     }
-    const val = valorDoMes[k];
-    if (!pago && val != null && Math.abs((g.valor || 0) - val) >= 0.005 && (g.parcelas || 1) === 1) {
+    if (!antes) continue;   // sem mudança de vigência: não mexe no valor do mês
+    const val = _cfValorVigNoMes(vigs, l.valor, k);
+    const valAnt = _cfValorVigNoMes(antes.vigencias, antes.valorBase, k);
+    const intocado = valAnt != null && Math.abs((g.valor || 0) - valAnt) < 0.005;
+    if (!pago && intocado && val != null && Math.abs((g.valor || 0) - val) >= 0.005 && (g.parcelas || 1) === 1) {
       const ok = await sbFetch('lancamentos', 'PATCH', { valor: val }, `?id=eq.${gid}`);
       if (ok) { g.valor = val; r.atualizados++; r.mudou = true; }
     }
@@ -20690,10 +20706,10 @@ async function cfSincronizarGerados(l, dados) {
   return r;
 }
 
-async function cfGerarLancamentosMensais(l) {
+async function cfGerarLancamentosMensais(l, antes) {
   const dados = cfDadosDoLanc(l.id);
   if (!dados || !l) return 0;
-  const _sync = await cfSincronizarGerados(l, dados);
+  const _sync = await cfSincronizarGerados(l, dados, antes);
   window._cfUltimaSync = _sync;
   const base = l.dtprev || l.dtcompra;
   if (!base) return 0;
